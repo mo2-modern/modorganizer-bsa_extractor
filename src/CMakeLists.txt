@@ -9,6 +9,6 @@ find_package(lz4 CONFIG REQUIRED)
 find_package(Boost CONFIG REQUIRED COMPONENTS thread interprocess)
 
 add_library(bsa_extractor SHARED)
-mo2_configure_plugin(bsa_extractor WARNINGS OFF)
+mo2_configure_plugin(bsa_extractor WARNINGS OFF WERROR ON)
 target_link_libraries(bsa_extractor PRIVATE mo2::uibase mo2::bsatk)
 mo2_install_plugin(bsa_extractor)
