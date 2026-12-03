@@ -1,0 +1,178 @@
+name: Build BSA Extractor (modern)
+
+# CI for the mo2-modern fork. It builds `modern` and nothing else.
+#
+# build.yml next to this file is upstream's and cannot pass here: it wants
+# ModOrganizer2's Azure binary cache (AZ_BLOB_VCPKG_URL / AZ_BLOB_SAS), which this
+# org does not have, and ModOrganizer2/build-with-mob-action builds the
+# dependencies with upstream's vs2022 presets and upstream's Qt. It is left
+# untouched so a sync never conflicts on it, and it is meant to be disabled in
+# this repository's Actions settings.
+#
+# This plugin needs uibase and bsatk, so the job builds both from their own
+# `modern` branches first, the way upstream's action does from `master`.
+
+on:
+  push:
+    branches: [modern]
+  pull_request:
+    branches: [modern]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Same label as mo2-superbuild: VS 2026 with v145. windows-2025 is VS 2022.
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: bsa_extractor
+
+      - uses: actions/checkout@v7
+        with:
+          repository: mo2-modern/cmake_common
+          ref: modern
+          path: cmake_common
+
+      - uses: actions/checkout@v7
+        with:
+          repository: mo2-modern/modorganizer-uibase
+          ref: modern
+          path: deps/uibase
+
+      - uses: actions/checkout@v7
+        with:
+          repository: mo2-modern/modorganizer-bsatk
+          ref: modern
+          path: deps/bsatk
+
+      # Only the two files that pin Qt and aqt. The superbuild is where those
+      # pins live; they are read from it, never restated here.
+      - uses: actions/checkout@v7
+        with:
+          repository: mo2-modern/mo2-superbuild
+          path: superbuild
+          sparse-checkout: |
+            CMakeLists.txt
+            cmake/aqt-requirements.txt
+          sparse-checkout-cone-mode: false
+
+      - name: Read the Qt pin from the superbuild
+        id: qt
+        shell: pwsh
+        run: |
+          $cml = Get-Content superbuild/CMakeLists.txt -Raw
+          $q = [char]34
+          $ver  = [regex]::Match($cml, "set\(MO2_QT_VERSION $q([^$q]+)$q").Groups[1].Value
+          $arch = [regex]::Match($cml, "set\(MO2_QT_ARCH $q([^$q]+)$q").Groups[1].Value
+          $aqt  = [regex]::Match($cml, "set\(MO2_AQTINSTALL_COMMIT $q([0-9a-f]{40})$q").Groups[1].Value
+          if (-not $ver -or -not $arch -or -not $aqt) {
+            throw "Could not read the Qt pin from mo2-superbuild's CMakeLists.txt. If those variables were renamed, update this step."
+          }
+          "version=$ver" | Out-File $env:GITHUB_OUTPUT -Append
+          "arch=$arch"   | Out-File $env:GITHUB_OUTPUT -Append
+          "aqt=$aqt"     | Out-File $env:GITHUB_OUTPUT -Append
+          "MO2_QT_PREFIX=$env:GITHUB_WORKSPACE\qt\$ver\$arch" | Out-File $env:GITHUB_ENV -Append
+          Write-Host "Qt $ver $arch, aqt $aqt"
+
+      # Base Qt only: uibase needs Network, Qml, Quick, QuickWidgets and Widgets,
+      # all of which are in the base install. No restore-keys on purpose, a
+      # partial match would restore a different Qt.
+      - name: Cache Qt
+        id: qt-cache
+        uses: actions/cache@v6
+        with:
+          path: qt
+          key: qt-${{ steps.qt.outputs.version }}-${{ steps.qt.outputs.arch }}-base
+
+      - uses: actions/setup-python@v7
+        if: steps.qt-cache.outputs.cache-hit != 'true'
+        with:
+          python-version: "3.14"
+
+      # The superbuild's recipe: aqt's dependencies hash-verified, then aqt itself
+      # from the pinned commit with --no-deps.
+      - name: Install Qt
+        if: steps.qt-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          function Check($what) { if ($LASTEXITCODE -ne 0) { throw "$what failed" } }
+          python -m venv aqt-venv
+          Check "creating the venv"
+          $py = "aqt-venv/Scripts/python.exe"
+          & $py -m pip install --disable-pip-version-check --require-hashes -r superbuild/cmake/aqt-requirements.txt
+          Check "installing aqt's dependencies"
+          & $py -m pip install --disable-pip-version-check --no-deps "git+https://github.com/miurahr/aqtinstall@${{ steps.qt.outputs.aqt }}"
+          Check "installing aqt"
+          & $py -m aqt install-qt windows desktop "${{ steps.qt.outputs.version }}" "win64_${{ steps.qt.outputs.arch }}" -O qt
+          Check "aqt install-qt"
+
+      - name: Check Qt and point VCPKG_ROOT at the runner's vcpkg
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "$env:MO2_QT_PREFIX/lib/cmake/Qt6/Qt6Config.cmake")) {
+            throw "No Qt at $env:MO2_QT_PREFIX."
+          }
+          # CMakePresets.json resolves the toolchain through $env{VCPKG_ROOT}.
+          $root = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $root -or -not (Test-Path "$root/scripts/buildsystems/vcpkg.cmake")) {
+            throw "This runner image has no vcpkg at VCPKG_INSTALLATION_ROOT ('$root')."
+          }
+          "VCPKG_ROOT=$root" | Out-File $env:GITHUB_ENV -Append
+          "VCPKG_BINARY_SOURCES=clear;files,$env:GITHUB_WORKSPACE\vcpkg-cache,readwrite" | Out-File $env:GITHUB_ENV -Append
+          "MO2_PREFIX_PATH=$env:MO2_QT_PREFIX;$env:GITHUB_WORKSPACE\cmake_common;$env:GITHUB_WORKSPACE\install\lib\cmake" | Out-File $env:GITHUB_ENV -Append
+
+      # vcpkg's `files` provider, carried by actions/cache. Not x-gha: that
+      # backend was removed from vcpkg and silently builds everything from source.
+      # One cache for all three manifests; they share a triplet, so boost is
+      # built once.
+      - name: Cache vcpkg binaries
+        uses: actions/cache@v6
+        with:
+          path: vcpkg-cache
+          key: vcpkg-${{ runner.os }}-vs2026-${{ hashFiles('bsa_extractor/vcpkg.json', 'deps/*/vcpkg.json') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-vs2026-
+
+      - name: Build uibase and bsatk
+        shell: pwsh
+        run: |
+          foreach ($dep in "uibase", "bsatk") {
+            Write-Host "::group::$dep"
+            Push-Location "deps/$dep"
+            cmake --preset vs2026-windows `
+              "-DCMAKE_PREFIX_PATH=$env:MO2_PREFIX_PATH" `
+              "-DCMAKE_INSTALL_PREFIX=$env:GITHUB_WORKSPACE\install" `
+              "-DBUILD_TESTING=OFF"
+            if ($LASTEXITCODE -ne 0) { throw "$dep configure failed" }
+            cmake --build vsbuild --config RelWithDebInfo --target INSTALL
+            if ($LASTEXITCODE -ne 0) { throw "$dep build failed" }
+            Pop-Location
+            Write-Host "::endgroup::"
+          }
+
+      - name: Configure
+        shell: pwsh
+        working-directory: bsa_extractor
+        run: |
+          cmake --preset vs2026-windows `
+            "-DCMAKE_PREFIX_PATH=$env:MO2_PREFIX_PATH" `
+            "-DCMAKE_INSTALL_PREFIX=$env:GITHUB_WORKSPACE\install"
+
+      - name: Build and install
+        shell: pwsh
+        working-directory: bsa_extractor
+        run: cmake --build vsbuild --config RelWithDebInfo --target INSTALL
+
+      # Assert on the installed file, not on the build's exit code.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bsa_extractor
+          path: install/bin/plugins/bsa_extractor.dll
+          if-no-files-found: error
